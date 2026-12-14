@@ -371,6 +371,31 @@ void InitDarkModeApi() {
   g_flush_menu = reinterpret_cast<FlushMenuThemesFn>(GetProcAddress(module, MAKEINTRESOURCEA(104)));
 }
 
+HHOOK g_cbt_hook = nullptr;
+
+LRESULT CALLBACK CbtProc(int code, WPARAM wparam, LPARAM lparam) {
+  if (code == HCBT_ACTIVATE) {
+    HWND hwnd = reinterpret_cast<HWND>(wparam);
+    if (hwnd != nullptr) {
+      wchar_t cls[64] = {0};
+      GetClassNameW(hwnd, cls, 64);
+      if (wcscmp(cls, L"#32770") == 0) {
+        BOOL dark = g_dark ? TRUE : FALSE;
+        DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+        DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
+        if (g_allow_dark != nullptr) g_allow_dark(hwnd, dark);
+        SetWindowTheme(hwnd, g_dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+        if (g_bg_brush != nullptr) {
+          SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, (LONG_PTR)g_bg_brush);
+        }
+        RedrawWindow(hwnd, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+      }
+    }
+  }
+  return CallNextHookEx(g_cbt_hook, code, wparam, lparam);
+}
+
 void ApplyDarkMode() {
   if (g_set_app_mode != nullptr) g_set_app_mode(g_dark ? 2 : 3);
   if (g_allow_dark != nullptr) {
@@ -385,7 +410,11 @@ void ApplyDarkMode() {
   SetWindowTheme(g_table, g_dark ? L"DarkMode_Explorer" : nullptr, nullptr);
 }
 
+bool g_applying_theme = false;
+
 void ApplyTheme() {
+  if (g_applying_theme) return;
+  g_applying_theme = true;
   g_dark = g_settings.theme == L"dark" ||
            (g_settings.theme != L"light" && SystemUsesDark());
   UpdatePalette();
@@ -411,6 +440,7 @@ void ApplyTheme() {
     InvalidateRect(g_hwnd, nullptr, TRUE);
   }
   ApplyDarkMode();
+  g_applying_theme = false;
 }
 
 void AppendLog(const std::wstring& line) {
@@ -919,7 +949,9 @@ bool PromptValue(HWND owner, const wchar_t* title, const wchar_t* label, std::ws
   SetDialogTheme(hwnd);
   CenterWindow(hwnd, owner);
   EnableWindow(owner, FALSE);
+  RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
   ShowWindow(hwnd, SW_SHOW);
+  RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
   if (state.edit != nullptr) {
     SetFocus(state.edit);
     SendMessageW(state.edit, EM_SETSEL, 0, -1);
@@ -1117,7 +1149,9 @@ bool ShowSettingsDialog(HWND owner) {
   SetDialogTheme(hwnd);
   CenterWindow(hwnd, owner);
   EnableWindow(owner, FALSE);
+  RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
   ShowWindow(hwnd, SW_SHOW);
+  RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
   MSG msg;
   while (IsWindow(hwnd) && GetMessageW(&msg, nullptr, 0, 0)) {
     if (!IsDialogMessageW(hwnd, &msg)) {
@@ -1485,7 +1519,9 @@ void ShowAboutDialog(HWND owner) {
   SetDialogTheme(hwnd);
   CenterWindow(hwnd, owner);
   EnableWindow(owner, FALSE);
+  RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
   ShowWindow(hwnd, SW_SHOW);
+  RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
   MSG msg;
   while (IsWindow(hwnd) && GetMessageW(&msg, nullptr, 0, 0)) {
     if (!IsDialogMessageW(hwnd, &msg)) {
@@ -1962,11 +1998,13 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     case WM_CTLCOLORSTATIC: {
       HDC dc = (HDC)wparam;
       HWND control = (HWND)lparam;
-      SetBkMode(dc, TRANSPARENT);
       if (control == g_log) {
+        SetBkMode(dc, OPAQUE);
+        SetBkColor(dc, g_pal.card);
         SetTextColor(dc, g_pal.text);
         return (LRESULT)g_card_brush;
       }
+      SetBkMode(dc, TRANSPARENT);
       SetTextColor(dc, g_pal.muted);
       return (LRESULT)g_bg_brush;
     }
@@ -2159,6 +2197,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
   icc.dwICC = ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES;
   InitCommonControlsEx(&icc);
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+  g_cbt_hook = SetWindowsHookExW(WH_CBT, CbtProc, nullptr, GetCurrentThreadId());
   InitDarkModeApi();
   SetEnvironmentVariableW(L"SUPERX_PROGRESS", L"1");
 
@@ -2205,9 +2244,9 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
   g_font_small = CreateFontW(-MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                              DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-  g_mono = CreateFontW(-MulDiv(9, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                       FIXED_PITCH | FF_MODERN, L"Consolas");
+  g_mono = CreateFontW(-MulDiv(10, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                       ANTIALIASED_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
   g_icons = CreateFontW(-MulDiv(14, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                         DEFAULT_PITCH | FF_SWISS, L"Segoe MDL2 Assets");
@@ -2224,6 +2263,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
       nullptr, instance,
       nullptr);
   if (hwnd == nullptr) return 1;
+  RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
   ShowWindow(hwnd, show);
   UpdateWindow(hwnd);
 
