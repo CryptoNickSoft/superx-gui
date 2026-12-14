@@ -11,6 +11,7 @@
 #include <shlobj.h>
 #include <objbase.h>
 #include <dwmapi.h>
+#include <uxtheme.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -127,6 +128,14 @@ HBRUSH g_card_brush = nullptr;
 HBRUSH g_border_brush = nullptr;
 HPEN g_border_pen = nullptr;
 
+using SetPreferredAppModeFn = int(WINAPI*)(int);
+using AllowDarkModeForWindowFn = BOOL(WINAPI*)(HWND, BOOL);
+using FlushMenuThemesFn = void(WINAPI*)();
+
+SetPreferredAppModeFn g_set_app_mode = nullptr;
+AllowDarkModeForWindowFn g_allow_dark = nullptr;
+FlushMenuThemesFn g_flush_menu = nullptr;
+
 Settings g_settings;
 std::wstring g_image;
 std::wstring g_project;
@@ -183,6 +192,61 @@ std::wstring FullPath(const std::wstring& path) {
   DWORD n = GetFullPathNameW(path.c_str(), 32768, buf, nullptr);
   if (n == 0 || n >= 32768) return path;
   return std::wstring(buf, n);
+}
+
+bool IsAbsolutePath(const std::wstring& path) {
+  if (path.size() >= 2 && path[1] == L':') return true;
+  return path.size() >= 2 && path[0] == L'\\' && path[1] == L'\\';
+}
+
+std::wstring ToAbsolute(const std::wstring& path) {
+  if (path.empty()) return path;
+  if (IsAbsolutePath(path)) return FullPath(path);
+  return FullPath(ExeDir() + L"\\" + path);
+}
+
+std::vector<std::wstring> SplitPath(const std::wstring& path) {
+  std::vector<std::wstring> parts;
+  size_t i = 0;
+  if (path.size() >= 2 && path[1] == L':') {
+    parts.push_back(path.substr(0, 2));
+    i = 2;
+  }
+  while (i < path.size()) {
+    while (i < path.size() && (path[i] == L'\\' || path[i] == L'/')) ++i;
+    const size_t start = i;
+    while (i < path.size() && path[i] != L'\\' && path[i] != L'/') ++i;
+    if (i > start) parts.push_back(path.substr(start, i - start));
+  }
+  return parts;
+}
+
+std::wstring ToRelative(const std::wstring& path) {
+  if (path.empty()) return path;
+  const std::wstring full = ToAbsolute(path);
+  const std::wstring base = ExeDir();
+  const std::vector<std::wstring> target = SplitPath(full);
+  const std::vector<std::wstring> origin = SplitPath(base);
+  if (target.empty() || origin.empty()) return full;
+  if (_wcsicmp(target[0].c_str(), origin[0].c_str()) != 0) return full;
+
+  size_t common = 1;
+  while (common < target.size() && common < origin.size() &&
+         _wcsicmp(target[common].c_str(), origin[common].c_str()) == 0) {
+    ++common;
+  }
+
+  std::wstring relative;
+  for (size_t i = common; i < origin.size(); ++i) {
+    if (!relative.empty()) relative += L"\\";
+    relative += L"..";
+  }
+  for (size_t i = common; i < target.size(); ++i) {
+    if (!relative.empty()) relative += L"\\";
+    relative += target[i];
+  }
+  if (relative.empty()) relative = L".";
+  return relative;
 }
 
 std::wstring DetectSuperx() {
@@ -256,8 +320,8 @@ void LoadSettings() {
                              (DWORD)(sizeof(buf) / sizeof(buf[0])), path.c_str());
     return std::wstring(buf);
   };
-  g_settings.exe = read(L"exe", L"");
-  g_settings.outdir = read(L"outdir", L"");
+  g_settings.exe = ToAbsolute(read(L"exe", L""));
+  g_settings.outdir = ToAbsolute(read(L"outdir", L""));
   g_settings.layout = read(L"layout", L"exact");
   g_settings.theme = read(L"theme", L"system");
   g_settings.sparse = GetPrivateProfileIntW(L"superX", L"sparse", 0, path.c_str()) != 0;
@@ -274,8 +338,10 @@ void LoadSettings() {
 
 void SaveSettings() {
   const std::wstring path = SettingsPath();
-  WritePrivateProfileStringW(L"superX", L"exe", g_settings.exe.c_str(), path.c_str());
-  WritePrivateProfileStringW(L"superX", L"outdir", g_settings.outdir.c_str(), path.c_str());
+  const std::wstring exe = ToRelative(g_settings.exe);
+  const std::wstring outdir = ToRelative(g_settings.outdir);
+  WritePrivateProfileStringW(L"superX", L"exe", exe.c_str(), path.c_str());
+  WritePrivateProfileStringW(L"superX", L"outdir", outdir.c_str(), path.c_str());
   WritePrivateProfileStringW(L"superX", L"layout", g_settings.layout.c_str(), path.c_str());
   WritePrivateProfileStringW(L"superX", L"theme", g_settings.theme.c_str(), path.c_str());
   WritePrivateProfileStringW(L"superX", L"sparse", g_settings.sparse ? L"1" : L"0", path.c_str());
@@ -283,6 +349,40 @@ void SaveSettings() {
                              path.c_str());
   WritePrivateProfileStringW(L"superX", L"save_log", g_settings.save_log ? L"1" : L"0",
                              path.c_str());
+}
+
+void BuildMenu(HWND hwnd);
+
+void InitDarkModeApi() {
+  HMODULE module = LoadLibraryW(L"uxtheme.dll");
+  if (module == nullptr) return;
+  g_set_app_mode =
+      reinterpret_cast<SetPreferredAppModeFn>(GetProcAddress(module, MAKEINTRESOURCEA(135)));
+  g_allow_dark =
+      reinterpret_cast<AllowDarkModeForWindowFn>(GetProcAddress(module, MAKEINTRESOURCEA(136)));
+  g_flush_menu = reinterpret_cast<FlushMenuThemesFn>(GetProcAddress(module, MAKEINTRESOURCEA(104)));
+}
+
+void ApplyDarkMode() {
+  if (g_set_app_mode != nullptr) g_set_app_mode(g_dark ? 2 : 3);
+  if (g_allow_dark != nullptr) {
+    if (g_hwnd != nullptr) g_allow_dark(g_hwnd, g_dark ? TRUE : FALSE);
+    if (g_log != nullptr) g_allow_dark(g_log, g_dark ? TRUE : FALSE);
+    if (g_table != nullptr) g_allow_dark(g_table, g_dark ? TRUE : FALSE);
+  }
+  if (g_flush_menu != nullptr) g_flush_menu();
+
+  SetWindowTheme(g_hwnd, g_dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+  SetWindowTheme(g_log, g_dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+  SetWindowTheme(g_table, g_dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+
+  if (g_hwnd != nullptr) {
+    HMENU old = GetMenu(g_hwnd);
+    SetMenu(g_hwnd, nullptr);
+    if (old != nullptr) DestroyMenu(old);
+    BuildMenu(g_hwnd);
+    DrawMenuBar(g_hwnd);
+  }
 }
 
 void ApplyTheme() {
@@ -310,6 +410,7 @@ void ApplyTheme() {
     DwmSetWindowAttribute(g_hwnd, 19, &dark, sizeof(dark));
     InvalidateRect(g_hwnd, nullptr, TRUE);
   }
+  ApplyDarkMode();
 }
 
 void AppendLog(const std::wstring& line) {
@@ -818,13 +919,13 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         SendMessageW(h, WM_SETFONT, (WPARAM)g_font, TRUE);
       };
       label(L"Путь к superx.exe:", 14, 14, 300);
-      state->exe = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", state->settings->exe.c_str(),
+      state->exe = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", ToRelative(state->settings->exe).c_str(),
                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 14, 34,
                                    410, 24, hwnd, (HMENU)2001, g_hinst, nullptr);
       CreateWindowExW(0, L"BUTTON", L"…", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 432, 34, 44, 24,
                       hwnd, (HMENU)2002, g_hinst, nullptr);
       label(L"Каталог для результатов:", 14, 72, 300);
-      state->outdir = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", state->settings->outdir.c_str(),
+      state->outdir = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", ToRelative(state->settings->outdir).c_str(),
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 14, 92,
                                       410, 24, hwnd, (HMENU)2003, g_hinst, nullptr);
       CreateWindowExW(0, L"BUTTON", L"…", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 432, 92, 44, 24,
@@ -919,21 +1020,21 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
       if (id == 2002) {
         std::wstring path;
         if (OpenFileDialog(hwnd, L"superx.exe\0superx.exe\0Все файлы\0*.*\0\0", nullptr, path)) {
-          SetWindowTextW(state->exe, path.c_str());
+          SetWindowTextW(state->exe, ToRelative(path).c_str());
         }
         return 0;
       }
       if (id == 2004) {
         std::wstring path;
-        if (PickFolder(hwnd, path)) SetWindowTextW(state->outdir, path.c_str());
+        if (PickFolder(hwnd, path)) SetWindowTextW(state->outdir, ToRelative(path).c_str());
         return 0;
       }
       if (id == IDOK) {
         wchar_t buf[32768] = {0};
         GetWindowTextW(state->exe, buf, 32767);
-        state->settings->exe = buf;
+        state->settings->exe = ToAbsolute(buf);
         GetWindowTextW(state->outdir, buf, 32767);
-        state->settings->outdir = buf;
+        state->settings->outdir = ToAbsolute(buf);
         state->settings->layout =
             SendMessageW(state->layout, CB_GETCURSEL, 0, 0) == 1 ? L"auto" : L"exact";
         state->settings->sparse = state->sparse_on;
@@ -1082,7 +1183,8 @@ bool EnsureImage() {
   if (!OpenFileDialog(g_hwnd, L"Образы super (*.img)\0*.img\0Все файлы\0*.*\0\0", L"img", path)) {
     return false;
   }
-  g_image = path;
+  g_image = ToAbsolute(path);
+  if (g_path != nullptr) SetWindowTextW(g_path, ToRelative(g_image).c_str());
   return true;
 }
 
@@ -1123,8 +1225,8 @@ bool LooksLikeProject(const std::wstring& path) {
 }
 
 void OpenImagePath(const std::wstring& path) {
-  g_image = FullPath(path);
-  SetWindowTextW(g_path, g_image.c_str());
+  g_image = ToAbsolute(path);
+  SetWindowTextW(g_path, ToRelative(g_image).c_str());
   SetStatus(L"Чтение разделов…");
   StartCommand(MakeArgs({L"dump", g_image, L"--tsv"}), L"Чтение разделов…", true);
 }
@@ -1251,7 +1353,7 @@ void OnRefresh() {
 
 void OnSettings() {
   if (ShowSettingsDialog(g_hwnd)) {
-    SetStatus(g_settings.exe.empty() ? L"superx.exe не найден" : L"superx: " + g_settings.exe);
+    SetStatus(g_settings.exe.empty() ? L"superx.exe не найден" : L"superx: " + ToRelative(g_settings.exe));
   }
 }
 
@@ -1266,11 +1368,91 @@ void OnHelp() {
   }
 }
 
+LRESULT CALLBACK AboutProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+  switch (msg) {
+    case WM_CREATE:
+      CreateFlatControl(hwnd, IDOK, L"OK", 152, 156, 96, 30);
+      return 0;
+    case WM_ERASEBKGND: {
+      RECT rc;
+      GetClientRect(hwnd, &rc);
+      FillRect((HDC)wparam, &rc, g_bg_brush);
+      return 1;
+    }
+    case WM_PAINT: {
+      PAINTSTRUCT ps;
+      HDC dc = BeginPaint(hwnd, &ps);
+      RECT rc;
+      GetClientRect(hwnd, &rc);
+      FillRect(dc, &rc, g_bg_brush);
+      SetBkMode(dc, TRANSPARENT);
+
+      RECT title{20, 16, rc.right - 20, 48};
+      SelectObject(dc, g_title);
+      SetTextColor(dc, g_pal.text);
+      DrawTextW(dc, kAppName, -1, &title, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+      const std::wstring version = std::wstring(L"версия ") + kAppVersion;
+      RECT version_rc{20, 48, rc.right - 20, 70};
+      SelectObject(dc, g_font);
+      SetTextColor(dc, g_pal.accent);
+      DrawTextW(dc, version.c_str(), -1, &version_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+      RECT body{20, 78, rc.right - 20, 140};
+      SetTextColor(dc, g_pal.muted);
+      DrawTextW(dc, L"Графическая оболочка для superx:\nсборка и разборка образов super.img.",
+                -1, &body, DT_LEFT | DT_TOP | DT_WORDBREAK);
+
+      RECT foot{20, 140, rc.right - 20, 158};
+      SelectObject(dc, g_font_small);
+      DrawTextW(dc, L"Лицензия MIT · CryptoNickSoft", -1, &foot, DT_LEFT | DT_SINGLELINE);
+
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+    case WM_DRAWITEM: {
+      DRAWITEMSTRUCT* item = reinterpret_cast<DRAWITEMSTRUCT*>(lparam);
+      if (item->CtlType == ODT_BUTTON) {
+        DrawDialogButton(item);
+        return TRUE;
+      }
+      break;
+    }
+    case WM_COMMAND:
+      if (LOWORD(wparam) == IDOK && HIWORD(wparam) == BN_CLICKED) {
+        CloseDialog(hwnd);
+        return 0;
+      }
+      break;
+    case WM_CLOSE:
+      CloseDialog(hwnd);
+      return 0;
+  }
+  return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
+
+void ShowAboutDialog(HWND owner) {
+  HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"SuperXAbout", L"О программе",
+                              WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT,
+                              400, 230, owner, nullptr, g_hinst, nullptr);
+  if (hwnd == nullptr) return;
+  SetDialogTheme(hwnd);
+  CenterWindow(hwnd, owner);
+  EnableWindow(owner, FALSE);
+  ShowWindow(hwnd, SW_SHOW);
+  MSG msg;
+  while (IsWindow(hwnd) && GetMessageW(&msg, nullptr, 0, 0)) {
+    if (!IsDialogMessageW(hwnd, &msg)) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+  }
+  EnableWindow(owner, TRUE);
+  SetForegroundWindow(owner);
+}
+
 void OnAbout() {
-  std::wstring text = std::wstring(kAppName) + L" " + kAppVersion +
-                      L"\n\nГрафическая оболочка для superx.\n"
-                      L"Перетащите образ, проект или части в окно.";
-  MessageBoxW(g_hwnd, text.c_str(), kAppName, MB_ICONINFORMATION);
+  ShowAboutDialog(g_hwnd);
 }
 
 void OnDrop(HDROP drop) {
@@ -1631,7 +1813,6 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       g_hwnd = hwnd;
       DragAcceptFiles(hwnd, TRUE);
       CreateControls(hwnd);
-      BuildMenu(hwnd);
       ApplyTheme();
       return 0;
     case WM_SIZE: {
@@ -1784,7 +1965,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       if (was_capture) {
         if (code == 0) {
           ParseTsv(g_capture_text);
-          SetStatus(L"Образ: " + g_image + L" — разделов: " +
+          SetStatus(L"Образ: " + ToRelative(g_image) + L" — разделов: " +
                     std::to_wstring((unsigned long long)g_rows.size()));
           g_percent = 100;
         } else {
@@ -1845,6 +2026,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
   icc.dwSize = sizeof(icc);
   icc.dwICC = ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES;
   InitCommonControlsEx(&icc);
+  InitDarkModeApi();
   SetEnvironmentVariableW(L"SUPERX_PROGRESS", L"1");
 
   WNDCLASSEXW wc{};
@@ -1871,6 +2053,11 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
   settings.lpfnWndProc = SettingsProc;
   settings.lpszClassName = L"SuperXSettings";
   RegisterClassExW(&settings);
+
+  WNDCLASSEXW about = prompt;
+  about.lpfnWndProc = AboutProc;
+  about.lpszClassName = L"SuperXAbout";
+  RegisterClassExW(&about);
 
   HDC screen = GetDC(nullptr);
   const int dpi = screen ? GetDeviceCaps(screen, LOGPIXELSY) : 96;
@@ -1911,8 +2098,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
     AppendLog(L"superx.exe не найден — откройте настройки и укажите путь.");
     SetStatus(L"Укажите путь к superx.exe в настройках");
   } else {
-    AppendLog(L"superx: " + g_settings.exe);
-    SetStatus(L"superx: " + g_settings.exe);
+    AppendLog(L"superx: " + ToRelative(g_settings.exe));
+    SetStatus(L"superx: " + ToRelative(g_settings.exe));
   }
   AppendLog(L"Перетащите образ, проект или части в окно или нажмите «Открыть образ».");
 
