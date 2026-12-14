@@ -112,6 +112,7 @@ HWND g_cancel = nullptr;
 HWND g_hover = nullptr;
 WNDPROC g_button_proc = nullptr;
 WNDPROC g_header_proc = nullptr;
+LRESULT CALLBACK ButtonProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
 std::vector<HWND> g_buttons;
 
 HFONT g_font = nullptr;
@@ -595,6 +596,94 @@ void CenterWindow(HWND window, HWND owner) {
   SetWindowPos(window, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
 }
 
+void SetDialogTheme(HWND hwnd) {
+  BOOL dark = g_dark ? TRUE : FALSE;
+  DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+  DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
+}
+
+void DrawDialogButton(const DRAWITEMSTRUCT* item) {
+  HDC dc = item->hDC;
+  RECT rc = item->rcItem;
+  wchar_t text[128] = {0};
+  GetWindowTextW(item->hwndItem, text, 127);
+  const bool disabled = (item->itemState & ODS_DISABLED) != 0;
+  const bool pressed = (item->itemState & ODS_SELECTED) != 0;
+  const bool primary = item->CtlID == IDOK;
+  const bool hover = !disabled && g_hover == item->hwndItem;
+
+  FillRect(dc, &rc, g_bg_brush);
+  COLORREF background = primary
+                            ? (pressed ? RGB(36, 94, 214) : (hover ? RGB(70, 130, 245) : g_pal.accent))
+                            : (pressed ? g_pal.pressed : (hover ? g_pal.hover : g_pal.card));
+  HBRUSH brush = CreateSolidBrush(background);
+  HPEN pen = CreatePen(PS_SOLID, 1, primary ? background : g_pal.border);
+  HGDIOBJ old_brush = SelectObject(dc, brush);
+  HGDIOBJ old_pen = SelectObject(dc, pen);
+  RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, 12, 12);
+  SelectObject(dc, old_pen);
+  SelectObject(dc, old_brush);
+  DeleteObject(brush);
+  DeleteObject(pen);
+
+  SetBkMode(dc, TRANSPARENT);
+  SelectObject(dc, g_font);
+  SetTextColor(dc, disabled ? g_pal.muted : (primary ? RGB(255, 255, 255) : g_pal.text));
+  DrawTextW(dc, text, -1, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+  if ((item->itemState & ODS_FOCUS) != 0) DrawFocusRect(dc, &rc);
+}
+
+void DrawCheckbox(const DRAWITEMSTRUCT* item, bool checked) {
+  HDC dc = item->hDC;
+  RECT rc = item->rcItem;
+  const bool disabled = (item->itemState & ODS_DISABLED) != 0;
+  FillRect(dc, &rc, g_bg_brush);
+  SetBkMode(dc, TRANSPARENT);
+
+  RECT box{rc.left + 2, rc.top + ((rc.bottom - rc.top) - 16) / 2, rc.left + 18,
+           rc.top + ((rc.bottom - rc.top) - 16) / 2 + 16};
+  HBRUSH fill = CreateSolidBrush(checked ? g_pal.accent : g_pal.card);
+  HPEN pen = CreatePen(PS_SOLID, 1, checked ? g_pal.accent : g_pal.border);
+  HGDIOBJ old_brush = SelectObject(dc, fill);
+  HGDIOBJ old_pen = SelectObject(dc, pen);
+  RoundRect(dc, box.left, box.top, box.right, box.bottom, 6, 6);
+  SelectObject(dc, old_pen);
+  SelectObject(dc, old_brush);
+  DeleteObject(fill);
+  DeleteObject(pen);
+
+  if (checked) {
+    SelectObject(dc, g_icons);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    RECT check_rc = box;
+    DrawTextW(dc, L"\uE73E", -1, &check_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+  }
+
+  wchar_t text[128] = {0};
+  GetWindowTextW(item->hwndItem, text, 127);
+  SelectObject(dc, g_font);
+  SetTextColor(dc, disabled ? g_pal.muted : g_pal.text);
+  RECT text_rc{rc.left + 24, rc.top, rc.right, rc.bottom};
+  DrawTextW(dc, text, -1, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+  if ((item->itemState & ODS_FOCUS) != 0) DrawFocusRect(dc, &rc);
+}
+
+void CloseDialog(HWND hwnd) {
+  HWND owner = GetWindow(hwnd, GW_OWNER);
+  DestroyWindow(hwnd);
+  if (owner != nullptr) PostMessageW(owner, WM_NULL, 0, 0);
+}
+
+HWND CreateFlatControl(HWND parent, int id, const wchar_t* text, int x, int y, int w, int h) {
+  HWND control = CreateWindowExW(0, L"BUTTON", text,
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, x, y, w, h,
+                                 parent, (HMENU)(INT_PTR)id, g_hinst, nullptr);
+  if (g_button_proc != nullptr) SetWindowLongPtrW(control, GWLP_WNDPROC, (LONG_PTR)ButtonProc);
+  SendMessageW(control, WM_SETFONT, (WPARAM)g_font, TRUE);
+  return control;
+}
+
 struct PromptState {
   std::wstring title;
   std::wstring label;
@@ -614,38 +703,58 @@ LRESULT CALLBACK PromptProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                                    14, 14, 420, 34, hwnd, nullptr, g_hinst, nullptr);
       state->edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", state->value.c_str(),
                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 14, 52,
-                                    418, 24, hwnd, (HMENU)1, g_hinst, nullptr);
-      CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                      250, 92, 86, 28, hwnd, (HMENU)IDOK, g_hinst, nullptr);
-      CreateWindowExW(0, L"BUTTON", L"Отмена", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 344, 92, 86, 28,
-                      hwnd, (HMENU)IDCANCEL, g_hinst, nullptr);
+                                    418, 24, hwnd, (HMENU)100, g_hinst, nullptr);
+      CreateFlatControl(hwnd, IDOK, L"OK", 250, 92, 86, 28);
+      CreateFlatControl(hwnd, IDCANCEL, L"Отмена", 344, 92, 86, 28);
       SendMessageW(label, WM_SETFONT, (WPARAM)g_font, TRUE);
       SendMessageW(state->edit, WM_SETFONT, (WPARAM)g_font, TRUE);
-      SendMessageW(GetDlgItem(hwnd, IDOK), WM_SETFONT, (WPARAM)g_font, TRUE);
-      SendMessageW(GetDlgItem(hwnd, IDCANCEL), WM_SETFONT, (WPARAM)g_font, TRUE);
-      SetFocus(state->edit);
-      SendMessageW(state->edit, EM_SETSEL, 0, -1);
       return 0;
+    }
+    case WM_ERASEBKGND: {
+      RECT rc;
+      GetClientRect(hwnd, &rc);
+      FillRect((HDC)wparam, &rc, g_bg_brush);
+      return 1;
+    }
+    case WM_CTLCOLORSTATIC: {
+      HDC dc = (HDC)wparam;
+      SetBkMode(dc, TRANSPARENT);
+      SetTextColor(dc, g_pal.text);
+      return (LRESULT)g_bg_brush;
+    }
+    case WM_CTLCOLOREDIT: {
+      HDC dc = (HDC)wparam;
+      SetBkColor(dc, g_pal.card);
+      SetTextColor(dc, g_pal.text);
+      return (LRESULT)g_card_brush;
+    }
+    case WM_DRAWITEM: {
+      DRAWITEMSTRUCT* item = reinterpret_cast<DRAWITEMSTRUCT*>(lparam);
+      if (item->CtlType == ODT_BUTTON) {
+        DrawDialogButton(item);
+        return TRUE;
+      }
+      break;
     }
     case WM_COMMAND: {
       const int id = LOWORD(wparam);
-      if (id == IDOK && state != nullptr) {
+      if (id == IDOK && HIWORD(wparam) == BN_CLICKED && state != nullptr) {
         wchar_t buf[32768] = {0};
         GetWindowTextW(state->edit, buf, 32767);
         state->value = buf;
         state->ok = true;
-        DestroyWindow(hwnd);
+        CloseDialog(hwnd);
         return 0;
       }
-      if (id == IDCANCEL) {
-        DestroyWindow(hwnd);
+      if (id == IDCANCEL && HIWORD(wparam) == BN_CLICKED) {
+        CloseDialog(hwnd);
         return 0;
       }
       break;
     }
 
     case WM_CLOSE:
-      DestroyWindow(hwnd);
+      CloseDialog(hwnd);
       return 0;
   }
   return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -660,9 +769,14 @@ bool PromptValue(HWND owner, const wchar_t* title, const wchar_t* label, std::ws
                               WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT,
                               462, 166, owner, nullptr, g_hinst, &state);
   if (hwnd == nullptr) return false;
+  SetDialogTheme(hwnd);
   CenterWindow(hwnd, owner);
   EnableWindow(owner, FALSE);
   ShowWindow(hwnd, SW_SHOW);
+  if (state.edit != nullptr) {
+    SetFocus(state.edit);
+    SendMessageW(state.edit, EM_SETSEL, 0, -1);
+  }
   MSG msg;
   while (IsWindow(hwnd) && GetMessageW(&msg, nullptr, 0, 0)) {
     if (!IsDialogMessageW(hwnd, &msg)) {
@@ -685,6 +799,9 @@ struct SettingsState {
   HWND check = nullptr;
   HWND save = nullptr;
   HWND theme = nullptr;
+  bool sparse_on = false;
+  bool check_on = false;
+  bool save_on = false;
   bool ok = false;
 };
 
@@ -719,18 +836,12 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
       SendMessageW(state->layout, CB_ADDSTRING, 0, (LPARAM)L"exact");
       SendMessageW(state->layout, CB_ADDSTRING, 0, (LPARAM)L"auto");
       SendMessageW(state->layout, CB_SETCURSEL, state->settings->layout == L"auto" ? 1 : 0, 0);
-      state->sparse = CreateWindowExW(0, L"BUTTON", L"Собирать sparse",
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 14,
-                                      166, 150, 22, hwnd, (HMENU)2006, g_hinst, nullptr);
-      state->check = CreateWindowExW(0, L"BUTTON", L"Сверять образы",
-                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 180,
-                                     166, 150, 22, hwnd, (HMENU)2007, g_hinst, nullptr);
-      state->save = CreateWindowExW(0, L"BUTTON", L"Сохранять лог",
-                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 340, 166,
-                                    150, 22, hwnd, (HMENU)2008, g_hinst, nullptr);
-      CheckDlgButton(hwnd, 2006, state->settings->sparse ? BST_CHECKED : BST_UNCHECKED);
-      CheckDlgButton(hwnd, 2007, state->settings->check_images ? BST_CHECKED : BST_UNCHECKED);
-      CheckDlgButton(hwnd, 2008, state->settings->save_log ? BST_CHECKED : BST_UNCHECKED);
+      state->sparse = CreateFlatControl(hwnd, 2006, L"Собирать sparse", 14, 166, 150, 22);
+      state->check = CreateFlatControl(hwnd, 2007, L"Сверять образы", 180, 166, 150, 22);
+      state->save = CreateFlatControl(hwnd, 2008, L"Сохранять лог", 340, 166, 150, 22);
+      state->sparse_on = state->settings->sparse;
+      state->check_on = state->settings->check_images;
+      state->save_on = state->settings->save_log;
       label(L"Тема интерфейса:", 14, 200, 150);
       state->theme = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST, 170,
@@ -743,18 +854,68 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
                        ? 2
                        : (state->settings->theme == L"light" ? 1 : 0),
                    0);
-      CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                      286, 262, 92, 30, hwnd, (HMENU)IDOK, g_hinst, nullptr);
-      CreateWindowExW(0, L"BUTTON", L"Отмена", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 386, 262, 92,
-                      30, hwnd, (HMENU)IDCANCEL, g_hinst, nullptr);
-      for (HWND child : {state->exe, state->outdir, state->layout, state->sparse, state->check,
-                         state->save, GetDlgItem(hwnd, IDOK), GetDlgItem(hwnd, IDCANCEL)}) {
+      CreateFlatControl(hwnd, IDOK, L"OK", 286, 262, 92, 30);
+      CreateFlatControl(hwnd, IDCANCEL, L"Отмена", 386, 262, 92, 30);
+      for (HWND child : {state->exe, state->outdir, state->layout, state->theme}) {
         SendMessageW(child, WM_SETFONT, (WPARAM)g_font, TRUE);
       }
       return 0;
     }
+    case WM_ERASEBKGND: {
+      RECT rc;
+      GetClientRect(hwnd, &rc);
+      FillRect((HDC)wparam, &rc, g_bg_brush);
+      return 1;
+    }
+    case WM_CTLCOLORSTATIC: {
+      HDC dc = (HDC)wparam;
+      HWND control = (HWND)lparam;
+      SetBkMode(dc, TRANSPARENT);
+      SetTextColor(dc, g_pal.text);
+      if (state != nullptr && (control == state->layout || control == state->theme)) {
+        return (LRESULT)g_card_brush;
+      }
+      return (LRESULT)g_bg_brush;
+    }
+    case WM_CTLCOLOREDIT: {
+      HDC dc = (HDC)wparam;
+      SetBkColor(dc, g_pal.card);
+      SetTextColor(dc, g_pal.text);
+      return (LRESULT)g_card_brush;
+    }
+    case WM_CTLCOLORLISTBOX: {
+      HDC dc = (HDC)wparam;
+      SetBkColor(dc, g_pal.card);
+      SetTextColor(dc, g_pal.text);
+      return (LRESULT)g_card_brush;
+    }
+    case WM_DRAWITEM: {
+      DRAWITEMSTRUCT* item = reinterpret_cast<DRAWITEMSTRUCT*>(lparam);
+      if (item->CtlType == ODT_BUTTON) {
+        if (item->CtlID >= 2006 && item->CtlID <= 2008) {
+          bool checked = false;
+          if (state != nullptr) {
+            checked = item->CtlID == 2006
+                          ? state->sparse_on
+                          : (item->CtlID == 2007 ? state->check_on : state->save_on);
+          }
+          DrawCheckbox(item, checked);
+        } else {
+          DrawDialogButton(item);
+        }
+        return TRUE;
+      }
+      break;
+    }
     case WM_COMMAND: {
       const int id = LOWORD(wparam);
+      if (id >= 2006 && id <= 2008) {
+        bool* flag = id == 2006 ? &state->sparse_on
+                                : (id == 2007 ? &state->check_on : &state->save_on);
+        *flag = !*flag;
+        InvalidateRect((HWND)lparam, nullptr, TRUE);
+        return 0;
+      }
       if (id == 2002) {
         std::wstring path;
         if (OpenFileDialog(hwnd, L"superx.exe\0superx.exe\0Все файлы\0*.*\0\0", nullptr, path)) {
@@ -775,25 +936,25 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         state->settings->outdir = buf;
         state->settings->layout =
             SendMessageW(state->layout, CB_GETCURSEL, 0, 0) == 1 ? L"auto" : L"exact";
-        state->settings->sparse = IsDlgButtonChecked(hwnd, 2006) == BST_CHECKED;
-        state->settings->check_images = IsDlgButtonChecked(hwnd, 2007) == BST_CHECKED;
-        state->settings->save_log = IsDlgButtonChecked(hwnd, 2008) == BST_CHECKED;
+        state->settings->sparse = state->sparse_on;
+        state->settings->check_images = state->check_on;
+        state->settings->save_log = state->save_on;
         const int theme_index = (int)SendMessageW(state->theme, CB_GETCURSEL, 0, 0);
         state->settings->theme =
             theme_index == 2 ? L"dark" : (theme_index == 1 ? L"light" : L"system");
         state->ok = true;
-        DestroyWindow(hwnd);
+        CloseDialog(hwnd);
         return 0;
       }
-      if (id == IDCANCEL) {
-        DestroyWindow(hwnd);
+      if (id == IDCANCEL && HIWORD(wparam) == BN_CLICKED) {
+        CloseDialog(hwnd);
         return 0;
       }
       break;
     }
 
     case WM_CLOSE:
-      DestroyWindow(hwnd);
+      CloseDialog(hwnd);
       return 0;
   }
   return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -806,6 +967,7 @@ bool ShowSettingsDialog(HWND owner) {
                               WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT,
                               500, 340, owner, nullptr, g_hinst, &state);
   if (hwnd == nullptr) return false;
+  SetDialogTheme(hwnd);
   CenterWindow(hwnd, owner);
   EnableWindow(owner, FALSE);
   ShowWindow(hwnd, SW_SHOW);
@@ -961,8 +1123,8 @@ bool LooksLikeProject(const std::wstring& path) {
 }
 
 void OpenImagePath(const std::wstring& path) {
-  g_image = path;
-  SetWindowTextW(g_path, path.c_str());
+  g_image = FullPath(path);
+  SetWindowTextW(g_path, g_image.c_str());
   SetStatus(L"Чтение разделов…");
   StartCommand(MakeArgs({L"dump", g_image, L"--tsv"}), L"Чтение разделов…", true);
 }
@@ -1163,6 +1325,7 @@ void OnDrop(HDROP drop) {
 }
 
 LRESULT CALLBACK ButtonProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+  if (g_button_proc == nullptr) return DefWindowProcW(hwnd, msg, wparam, lparam);
   switch (msg) {
     case WM_MOUSEMOVE:
       if (g_hover != hwnd) {
@@ -1207,6 +1370,7 @@ void DrawSidebarButton(const DRAWITEMSTRUCT* item) {
   const bool pressed = (item->itemState & ODS_SELECTED) != 0;
   const bool hover = !disabled && g_hover == item->hwndItem;
 
+  FillRect(dc, &rc, g_card_brush);
   HBRUSH background = CreateSolidBrush(pressed ? g_pal.pressed : (hover ? g_pal.hover : g_pal.card));
   DrawRounded(dc, rc, 8, background, nullptr);
   DeleteObject(background);
@@ -1768,20 +1932,3 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
   }
   return 0;
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
