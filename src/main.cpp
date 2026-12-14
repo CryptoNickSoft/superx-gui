@@ -366,8 +366,10 @@ void InitDarkModeApi() {
   if (module == nullptr) return;
   g_set_app_mode =
       reinterpret_cast<SetPreferredAppModeFn>(GetProcAddress(module, MAKEINTRESOURCEA(135)));
+#if defined(_WIN64)
   g_allow_dark =
       reinterpret_cast<AllowDarkModeForWindowFn>(GetProcAddress(module, MAKEINTRESOURCEA(136)));
+#endif
   g_flush_menu = reinterpret_cast<FlushMenuThemesFn>(GetProcAddress(module, MAKEINTRESOURCEA(104)));
 }
 
@@ -773,10 +775,17 @@ void CenterWindow(HWND window, HWND owner) {
   SetWindowPos(window, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
 }
 
+BOOL CALLBACK ThemeDialogChildren(HWND child, LPARAM) {
+  SetWindowTheme(child, g_dark ? L"DarkMode_CFD" : nullptr, nullptr);
+  return TRUE;
+}
+
 void SetDialogTheme(HWND hwnd) {
   BOOL dark = g_dark ? TRUE : FALSE;
   DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
   DwmSetWindowAttribute(hwnd, 19, &dark, sizeof(dark));
+  SetWindowTheme(hwnd, g_dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+  EnumChildWindows(hwnd, ThemeDialogChildren, 0);
 }
 
 void DrawDialogButton(const DRAWITEMSTRUCT* item) {
@@ -973,11 +982,11 @@ struct SettingsState {
   Settings* settings = nullptr;
   HWND exe = nullptr;
   HWND outdir = nullptr;
-  HWND layout = nullptr;
+  int layout_index = 0;
   HWND sparse = nullptr;
   HWND check = nullptr;
   HWND save = nullptr;
-  HWND theme = nullptr;
+  int theme_index = 0;
   bool sparse_on = false;
   bool check_on = false;
   bool save_on = false;
@@ -1009,12 +1018,9 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
       CreateWindowExW(0, L"BUTTON", L"…", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 432, 92, 44, 24,
                       hwnd, (HMENU)2004, g_hinst, nullptr);
       label(L"Раскладка при сборке:", 14, 132, 200);
-      state->layout = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST, 170,
-                                      130, 130, 200, hwnd, (HMENU)2005, g_hinst, nullptr);
-      SendMessageW(state->layout, CB_ADDSTRING, 0, (LPARAM)L"exact");
-      SendMessageW(state->layout, CB_ADDSTRING, 0, (LPARAM)L"auto");
-      SendMessageW(state->layout, CB_SETCURSEL, state->settings->layout == L"auto" ? 1 : 0, 0);
+      state->layout_index = state->settings->layout == L"auto" ? 1 : 0;
+      CreateFlatControl(hwnd, 2005, state->layout_index == 1 ? L"auto" : L"exact", 170, 128, 130,
+                        26);
       state->sparse = CreateFlatControl(hwnd, 2006, L"Собирать sparse", 14, 166, 150, 22);
       state->check = CreateFlatControl(hwnd, 2007, L"Сверять образы", 180, 166, 150, 22);
       state->save = CreateFlatControl(hwnd, 2008, L"Сохранять лог", 340, 166, 150, 22);
@@ -1022,20 +1028,17 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
       state->check_on = state->settings->check_images;
       state->save_on = state->settings->save_log;
       label(L"Тема интерфейса:", 14, 200, 150);
-      state->theme = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
-                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST, 170,
-                                   198, 130, 200, hwnd, (HMENU)2009, g_hinst, nullptr);
-      SendMessageW(state->theme, CB_ADDSTRING, 0, (LPARAM)L"Системная");
-      SendMessageW(state->theme, CB_ADDSTRING, 0, (LPARAM)L"Светлая");
-      SendMessageW(state->theme, CB_ADDSTRING, 0, (LPARAM)L"Тёмная");
-      SendMessageW(state->theme, CB_SETCURSEL,
-                   state->settings->theme == L"dark"
-                       ? 2
-                       : (state->settings->theme == L"light" ? 1 : 0),
-                   0);
+      state->theme_index = state->settings->theme == L"dark"
+                               ? 2
+                               : (state->settings->theme == L"light" ? 1 : 0);
+      CreateFlatControl(hwnd, 2009,
+                        state->theme_index == 2
+                            ? L"Тёмная"
+                            : (state->theme_index == 1 ? L"Светлая" : L"Системная"),
+                        170, 196, 130, 26);
       CreateFlatControl(hwnd, IDOK, L"OK", 286, 262, 92, 30);
       CreateFlatControl(hwnd, IDCANCEL, L"Отмена", 386, 262, 92, 30);
-      for (HWND child : {state->exe, state->outdir, state->layout, state->theme}) {
+      for (HWND child : {state->exe, state->outdir}) {
         SendMessageW(child, WM_SETFONT, (WPARAM)g_font, TRUE);
       }
       return 0;
@@ -1051,9 +1054,6 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
       HWND control = (HWND)lparam;
       SetBkMode(dc, TRANSPARENT);
       SetTextColor(dc, g_pal.text);
-      if (state != nullptr && (control == state->layout || control == state->theme)) {
-        return (LRESULT)g_card_brush;
-      }
       return (LRESULT)g_bg_brush;
     }
     case WM_CTLCOLOREDIT: {
@@ -1088,6 +1088,37 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     }
     case WM_COMMAND: {
       const int id = LOWORD(wparam);
+      if (id == 2005 || id == 2009) {
+        RECT rc{};
+        GetWindowRect(reinterpret_cast<HWND>(lparam), &rc);
+        HMENU menu = CreatePopupMenu();
+        if (id == 2005) {
+          AppendMenuW(menu, MF_STRING, 1, L"exact");
+          AppendMenuW(menu, MF_STRING, 2, L"auto");
+        } else {
+          AppendMenuW(menu, MF_STRING, 1, L"Системная");
+          AppendMenuW(menu, MF_STRING, 2, L"Светлая");
+          AppendMenuW(menu, MF_STRING, 3, L"Тёмная");
+        }
+        const int choice = static_cast<int>(TrackPopupMenu(
+            menu, TPM_RETURNCMD | TPM_TOPALIGN | TPM_LEFTALIGN, rc.left, rc.bottom, 0, hwnd,
+            nullptr));
+        DestroyMenu(menu);
+        if (choice > 0) {
+          HWND button = reinterpret_cast<HWND>(lparam);
+          if (id == 2005) {
+            state->layout_index = choice - 1;
+            SetWindowTextW(button, state->layout_index == 1 ? L"auto" : L"exact");
+          } else {
+            state->theme_index = choice - 1;
+            SetWindowTextW(button, state->theme_index == 2
+                                       ? L"Тёмная"
+                                       : (state->theme_index == 1 ? L"Светлая" : L"Системная"));
+          }
+          InvalidateRect(button, nullptr, TRUE);
+        }
+        return 0;
+      }
       if (id >= 2006 && id <= 2008) {
         bool* flag = id == 2006 ? &state->sparse_on
                                 : (id == 2007 ? &state->check_on : &state->save_on);
@@ -1113,14 +1144,12 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         state->settings->exe = ToAbsolute(buf);
         GetWindowTextW(state->outdir, buf, 32767);
         state->settings->outdir = ToAbsolute(buf);
-        state->settings->layout =
-            SendMessageW(state->layout, CB_GETCURSEL, 0, 0) == 1 ? L"auto" : L"exact";
+        state->settings->layout = state->layout_index == 1 ? L"auto" : L"exact";
         state->settings->sparse = state->sparse_on;
         state->settings->check_images = state->check_on;
         state->settings->save_log = state->save_on;
-        const int theme_index = (int)SendMessageW(state->theme, CB_GETCURSEL, 0, 0);
         state->settings->theme =
-            theme_index == 2 ? L"dark" : (theme_index == 1 ? L"light" : L"system");
+            state->theme_index == 2 ? L"dark" : (state->theme_index == 1 ? L"light" : L"system");
         state->ok = true;
         CloseDialog(hwnd);
         return 0;

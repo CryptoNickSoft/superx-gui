@@ -50,7 +50,16 @@ C++ / Win32, без сторонних библиотек. Один exe, ста�
 build.bat
 ```
 
-Результат — `bin\superX.exe`. Нужен MinGW-w64 (`g++`, `windres`) или MSVC.
+Результат — `bin\superX.exe` (x64). Нужен MinGW-w64 (`g++`, `windres`) или MSVC.
+
+Версия для 32-битной Windows собирается MSVC из окружения x86:
+
+```bat
+build32.bat
+```
+
+Результат — `bin\superX32.exe`.
+
 
 ## Настройки
 

@@ -15,7 +15,7 @@ if errorlevel 1 goto failed
 g++ -std=c++17 -O2 -s -mwindows -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti ^
     -fno-unwind-tables -fno-asynchronous-unwind-tables -static -static-libgcc -static-libstdc++ ^
     -Wl,--gc-sections -o bin\superX.exe src\main.cpp bin\app.res.o ^
-    -lcomctl32 -lshell32 -lole32 -luuid -ldwmapi -luxtheme
+    -lcomctl32 -lshell32 -lole32 -luuid -ldwmapi -luxtheme -ladvapi32
 if errorlevel 1 goto failed
 goto done
 
@@ -27,7 +27,7 @@ rc /nologo /fo bin\app.res assets\app.rc
 if errorlevel 1 goto failed
 cl /nologo /std:c++17 /utf-8 /O2 /MT /EHsc /DUNICODE /D_UNICODE /Fo:bin\\ /Fe:bin\superX.exe ^
    src\main.cpp bin\app.res /link /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS ^
-   user32.lib gdi32.lib comctl32.lib shell32.lib ole32.lib uuid.lib dwmapi.lib uxtheme.lib
+   user32.lib gdi32.lib comctl32.lib shell32.lib ole32.lib uuid.lib dwmapi.lib uxtheme.lib advapi32.lib
 if errorlevel 1 goto failed
 goto done
 
