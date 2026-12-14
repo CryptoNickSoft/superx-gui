@@ -12,6 +12,7 @@
 #include <objbase.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
+#include <shobjidl.h>
 #include <windowsx.h>
 
 #include <cstdio>
@@ -635,54 +636,100 @@ void SaveLogIfNeeded() {
   AppendLog(L"лог сохранён: " + path);
 }
 
+struct FilterSpecs {
+  std::vector<std::wstring> storage;
+  std::vector<COMDLG_FILTERSPEC> specs;
+  explicit FilterSpecs(const wchar_t* filter) {
+    const wchar_t* p = filter;
+    while (p != nullptr && *p != 0) {
+      storage.push_back(p);
+      p += wcslen(p) + 1;
+      if (*p == 0) break;
+      storage.push_back(p);
+      p += wcslen(p) + 1;
+    }
+    for (size_t i = 0; i + 1 < storage.size(); i += 2) {
+      COMDLG_FILTERSPEC spec{};
+      spec.pszName = storage[i].c_str();
+      spec.pszSpec = storage[i + 1].c_str();
+      specs.push_back(spec);
+    }
+  }
+};
+
+bool ReadDialogResult(IFileDialog* dialog, std::wstring& out) {
+  IShellItem* item = nullptr;
+  if (FAILED(dialog->GetResult(&item)) || item == nullptr) return false;
+  wchar_t* path = nullptr;
+  bool ok = SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path != nullptr;
+  if (ok) out = path;
+  if (path != nullptr) CoTaskMemFree(path);
+  item->Release();
+  return ok;
+}
 bool OpenFileDialog(HWND owner, const wchar_t* filter, const wchar_t* def_ext,
                     std::wstring& path) {
-  wchar_t buf[32768] = {0};
-  if (!path.empty()) wcsncpy(buf, path.c_str(), 32767);
-  OPENFILENAMEW ofn{};
-  ofn.lStructSize = sizeof(ofn);
-  ofn.hwndOwner = owner;
-  ofn.lpstrFilter = filter;
-  ofn.lpstrFile = buf;
-  ofn.nMaxFile = 32768;
-  ofn.lpstrDefExt = def_ext;
-  ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-  if (!GetOpenFileNameW(&ofn)) return false;
-  path = buf;
-  return true;
+  IFileOpenDialog* dialog = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_IFileOpenDialog, reinterpret_cast<void**>(&dialog)))) {
+    return false;
+  }
+  FilterSpecs specs(filter);
+  if (!specs.specs.empty()) dialog->SetFileTypes((UINT)specs.specs.size(), specs.specs.data());
+  if (def_ext != nullptr && *def_ext != 0) dialog->SetDefaultExtension(def_ext);
+  if (!path.empty()) dialog->SetFileName(path.c_str());
+
+  FILEOPENDIALOGOPTIONS options = 0;
+  if (SUCCEEDED(dialog->GetOptions(&options))) {
+    dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST);
+  }
+  std::wstring result;
+  const bool ok = SUCCEEDED(dialog->Show(owner)) && ReadDialogResult(dialog, result);
+  dialog->Release();
+  if (ok) path = result;
+  return ok;
 }
 
 bool SaveFileDialog(HWND owner, const wchar_t* filter, const wchar_t* def_ext,
                     const std::wstring& initial, std::wstring& path) {
-  wchar_t buf[32768] = {0};
+  IFileSaveDialog* dialog = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_IFileSaveDialog, reinterpret_cast<void**>(&dialog)))) {
+    return false;
+  }
+  FilterSpecs specs(filter);
+  if (!specs.specs.empty()) dialog->SetFileTypes((UINT)specs.specs.size(), specs.specs.data());
+  if (def_ext != nullptr && *def_ext != 0) dialog->SetDefaultExtension(def_ext);
   const std::wstring& seed = initial.empty() ? path : initial;
-  if (!seed.empty()) wcsncpy(buf, seed.c_str(), 32767);
-  OPENFILENAMEW ofn{};
-  ofn.lStructSize = sizeof(ofn);
-  ofn.hwndOwner = owner;
-  ofn.lpstrFilter = filter;
-  ofn.lpstrFile = buf;
-  ofn.nMaxFile = 32768;
-  ofn.lpstrDefExt = def_ext;
-  ofn.Flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_OVERWRITEPROMPT;
-  if (!GetSaveFileNameW(&ofn)) return false;
-  path = buf;
-  return true;
+  if (!seed.empty()) dialog->SetFileName(seed.c_str());
+
+  FILEOPENDIALOGOPTIONS options = 0;
+  if (SUCCEEDED(dialog->GetOptions(&options))) {
+    dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_OVERWRITEPROMPT);
+  }
+  std::wstring result;
+  const bool ok = SUCCEEDED(dialog->Show(owner)) && ReadDialogResult(dialog, result);
+  dialog->Release();
+  if (ok) path = result;
+  return ok;
 }
 
 bool PickFolder(HWND owner, std::wstring& path) {
-  BROWSEINFOW bi{};
-  bi.hwndOwner = owner;
-  bi.lpszTitle = L"Выберите каталог";
-  bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-  LPITEMIDLIST idl = SHBrowseForFolderW(&bi);
-  if (idl == nullptr) return false;
-  wchar_t buf[MAX_PATH * 4] = {0};
-  bool ok = SHGetPathFromIDListW(idl, buf) != FALSE;
-  CoTaskMemFree(idl);
-  if (!ok) return false;
-  path = buf;
-  return true;
+  IFileOpenDialog* dialog = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                              IID_IFileOpenDialog, reinterpret_cast<void**>(&dialog)))) {
+    return false;
+  }
+  FILEOPENDIALOGOPTIONS options = 0;
+  if (SUCCEEDED(dialog->GetOptions(&options))) {
+    dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+  }
+  dialog->SetTitle(L"Выберите каталог");
+  std::wstring result;
+  const bool ok = SUCCEEDED(dialog->Show(owner)) && ReadDialogResult(dialog, result);
+  dialog->Release();
+  if (ok) path = result;
+  return ok;
 }
 
 void CenterWindow(HWND window, HWND owner) {
@@ -866,7 +913,7 @@ bool PromptValue(HWND owner, const wchar_t* title, const wchar_t* label, std::ws
   state.label = label;
   state.value = value;
   HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"SuperXPrompt", title,
-                              WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT,
+                              WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
                               462, 166, owner, nullptr, g_hinst, &state);
   if (hwnd == nullptr) return false;
   SetDialogTheme(hwnd);
@@ -1064,7 +1111,7 @@ bool ShowSettingsDialog(HWND owner) {
   SettingsState state;
   state.settings = &g_settings;
   HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"SuperXSettings", L"Настройки superX",
-                              WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT,
+                              WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
                               500, 340, owner, nullptr, g_hinst, &state);
   if (hwnd == nullptr) return false;
   SetDialogTheme(hwnd);
@@ -1432,7 +1479,7 @@ LRESULT CALLBACK AboutProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
 
 void ShowAboutDialog(HWND owner) {
   HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"SuperXAbout", L"О программе",
-                              WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT,
+                              WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
                               400, 230, owner, nullptr, g_hinst, nullptr);
   if (hwnd == nullptr) return;
   SetDialogTheme(hwnd);
@@ -1530,6 +1577,8 @@ LRESULT CALLBACK ButtonProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     case WM_ENABLE:
       InvalidateRect(hwnd, nullptr, TRUE);
       break;
+    case WM_ERASEBKGND:
+      return 1;
   }
   return CallWindowProcW(g_button_proc, hwnd, msg, wparam, lparam);
 }
@@ -2109,6 +2158,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
   icc.dwSize = sizeof(icc);
   icc.dwICC = ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES | ICC_LISTVIEW_CLASSES;
   InitCommonControlsEx(&icc);
+  CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
   InitDarkModeApi();
   SetEnvironmentVariableW(L"SUPERX_PROGRESS", L"1");
 
@@ -2128,7 +2178,7 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
   prompt.lpfnWndProc = PromptProc;
   prompt.hInstance = instance;
   prompt.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-  prompt.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+  prompt.hbrBackground = nullptr;
   prompt.lpszClassName = L"SuperXPrompt";
   RegisterClassExW(&prompt);
 
@@ -2170,7 +2220,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
 
   HWND hwnd = CreateWindowExW(
       0, L"SuperXMain", (std::wstring(kAppName) + L" — сборка и разборка super.img").c_str(),
-      WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1180, 800, nullptr, nullptr, instance,
+      WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 1180, 800, nullptr,
+      nullptr, instance,
       nullptr);
   if (hwnd == nullptr) return 1;
   ShowWindow(hwnd, show);
