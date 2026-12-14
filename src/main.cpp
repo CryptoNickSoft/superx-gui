@@ -10,6 +10,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <objbase.h>
+#include <dwmapi.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -20,7 +21,7 @@
 namespace {
 
 const wchar_t* kAppName = L"superX";
-const wchar_t* kAppVersion = L"0.2";
+const wchar_t* kAppVersion = L"0.3";
 
 enum {
   ID_OPEN_IMAGE = 1001,
@@ -49,21 +50,45 @@ const UINT WM_APP_DONE = WM_APP + 3;
 const int kSidebar = 232;
 const int kPad = 16;
 
-const COLORREF kBg = RGB(244, 246, 249);
-const COLORREF kCard = RGB(255, 255, 255);
-const COLORREF kText = RGB(31, 41, 55);
-const COLORREF kMuted = RGB(107, 114, 128);
-const COLORREF kAccent = RGB(47, 111, 237);
-const COLORREF kDisabled = RGB(163, 173, 187);
-const COLORREF kBorder = RGB(227, 232, 240);
-const COLORREF kTrack = RGB(230, 234, 242);
-const COLORREF kHover = RGB(238, 243, 252);
-const COLORREF kPressed = RGB(225, 234, 251);
+struct Palette {
+  COLORREF bg, card, text, muted, accent, border, track, hover, pressed;
+};
+
+Palette g_pal;
+bool g_dark = false;
+
+bool SystemUsesDark() {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                    L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0,
+                    KEY_READ, &key) != ERROR_SUCCESS) {
+    return false;
+  }
+  DWORD value = 1;
+  DWORD size = sizeof(value);
+  DWORD type = 0;
+  RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, &type, (LPBYTE)&value, &size);
+  RegCloseKey(key);
+  return value == 0;
+}
+
+void UpdatePalette() {
+  if (g_dark) {
+    g_pal = {RGB(18, 21, 26), RGB(30, 34, 41), RGB(230, 233, 239), RGB(148, 158, 172),
+             RGB(91, 141, 239), RGB(44, 50, 60), RGB(42, 48, 58), RGB(38, 44, 54),
+             RGB(48, 56, 68)};
+  } else {
+    g_pal = {RGB(244, 246, 249), RGB(255, 255, 255), RGB(31, 41, 55), RGB(107, 114, 128),
+             RGB(47, 111, 237), RGB(227, 232, 240), RGB(230, 234, 242), RGB(238, 243, 252),
+             RGB(225, 234, 251)};
+  }
+}
 
 struct Settings {
   std::wstring exe;
   std::wstring outdir;
   std::wstring layout = L"exact";
+  std::wstring theme = L"system";
   bool sparse = false;
   bool check_images = false;
   bool save_log = false;
@@ -86,6 +111,7 @@ HWND g_status = nullptr;
 HWND g_cancel = nullptr;
 HWND g_hover = nullptr;
 WNDPROC g_button_proc = nullptr;
+WNDPROC g_header_proc = nullptr;
 std::vector<HWND> g_buttons;
 
 HFONT g_font = nullptr;
@@ -192,8 +218,36 @@ std::wstring SettingsPath() {
   return dir + L"\\settings.ini";
 }
 
+void NormalizeSettingsFile(const std::wstring& path) {
+  HANDLE input = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (input == INVALID_HANDLE_VALUE) return;
+  LARGE_INTEGER size{};
+  if (!GetFileSizeEx(input, &size) || size.QuadPart < 3 || size.QuadPart > (1 << 20)) {
+    CloseHandle(input);
+    return;
+  }
+  std::string data((size_t)size.QuadPart, '\0');
+  DWORD got = 0;
+  ReadFile(input, &data[0], (DWORD)data.size(), &got, nullptr);
+  CloseHandle(input);
+  data.resize(got);
+  if (data.size() < 3 || (unsigned char)data[0] != 0xEF || (unsigned char)data[1] != 0xBB ||
+      (unsigned char)data[2] != 0xBF) {
+    return;
+  }
+  data.erase(0, 3);
+  HANDLE output = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (output == INVALID_HANDLE_VALUE) return;
+  DWORD written = 0;
+  WriteFile(output, data.data(), (DWORD)data.size(), &written, nullptr);
+  CloseHandle(output);
+}
+
 void LoadSettings() {
   const std::wstring path = SettingsPath();
+  NormalizeSettingsFile(path);
   wchar_t buf[32768];
   auto read = [&](const wchar_t* key, const wchar_t* def) {
     buf[0] = 0;
@@ -204,11 +258,16 @@ void LoadSettings() {
   g_settings.exe = read(L"exe", L"");
   g_settings.outdir = read(L"outdir", L"");
   g_settings.layout = read(L"layout", L"exact");
+  g_settings.theme = read(L"theme", L"system");
   g_settings.sparse = GetPrivateProfileIntW(L"superX", L"sparse", 0, path.c_str()) != 0;
   g_settings.check_images =
       GetPrivateProfileIntW(L"superX", L"check_images", 0, path.c_str()) != 0;
   g_settings.save_log = GetPrivateProfileIntW(L"superX", L"save_log", 0, path.c_str()) != 0;
   if (g_settings.layout != L"exact" && g_settings.layout != L"auto") g_settings.layout = L"exact";
+  if (g_settings.theme != L"system" && g_settings.theme != L"light" &&
+      g_settings.theme != L"dark") {
+    g_settings.theme = L"system";
+  }
   if (g_settings.exe.empty() || !FileExistsW(g_settings.exe)) g_settings.exe = DetectSuperx();
 }
 
@@ -217,11 +276,39 @@ void SaveSettings() {
   WritePrivateProfileStringW(L"superX", L"exe", g_settings.exe.c_str(), path.c_str());
   WritePrivateProfileStringW(L"superX", L"outdir", g_settings.outdir.c_str(), path.c_str());
   WritePrivateProfileStringW(L"superX", L"layout", g_settings.layout.c_str(), path.c_str());
+  WritePrivateProfileStringW(L"superX", L"theme", g_settings.theme.c_str(), path.c_str());
   WritePrivateProfileStringW(L"superX", L"sparse", g_settings.sparse ? L"1" : L"0", path.c_str());
   WritePrivateProfileStringW(L"superX", L"check_images", g_settings.check_images ? L"1" : L"0",
                              path.c_str());
   WritePrivateProfileStringW(L"superX", L"save_log", g_settings.save_log ? L"1" : L"0",
                              path.c_str());
+}
+
+void ApplyTheme() {
+  g_dark = g_settings.theme == L"dark" ||
+           (g_settings.theme != L"light" && SystemUsesDark());
+  UpdatePalette();
+  if (g_bg_brush) DeleteObject(g_bg_brush);
+  if (g_card_brush) DeleteObject(g_card_brush);
+  if (g_border_brush) DeleteObject(g_border_brush);
+  if (g_border_pen) DeleteObject(g_border_pen);
+  g_bg_brush = CreateSolidBrush(g_pal.bg);
+  g_card_brush = CreateSolidBrush(g_pal.card);
+  g_border_brush = CreateSolidBrush(g_pal.border);
+  g_border_pen = CreatePen(PS_SOLID, 1, g_pal.border);
+  if (g_table) {
+    ListView_SetBkColor(g_table, g_pal.card);
+    ListView_SetTextBkColor(g_table, g_pal.card);
+    ListView_SetTextColor(g_table, g_pal.text);
+    InvalidateRect(g_table, nullptr, TRUE);
+  }
+  if (g_log) InvalidateRect(g_log, nullptr, TRUE);
+  if (g_hwnd) {
+    BOOL dark = g_dark ? TRUE : FALSE;
+    DwmSetWindowAttribute(g_hwnd, 20, &dark, sizeof(dark));
+    DwmSetWindowAttribute(g_hwnd, 19, &dark, sizeof(dark));
+    InvalidateRect(g_hwnd, nullptr, TRUE);
+  }
 }
 
 void AppendLog(const std::wstring& line) {
@@ -556,6 +643,7 @@ LRESULT CALLBACK PromptProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       }
       break;
     }
+
     case WM_CLOSE:
       DestroyWindow(hwnd);
       return 0;
@@ -596,6 +684,7 @@ struct SettingsState {
   HWND sparse = nullptr;
   HWND check = nullptr;
   HWND save = nullptr;
+  HWND theme = nullptr;
   bool ok = false;
 };
 
@@ -642,9 +731,21 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
       CheckDlgButton(hwnd, 2006, state->settings->sparse ? BST_CHECKED : BST_UNCHECKED);
       CheckDlgButton(hwnd, 2007, state->settings->check_images ? BST_CHECKED : BST_UNCHECKED);
       CheckDlgButton(hwnd, 2008, state->settings->save_log ? BST_CHECKED : BST_UNCHECKED);
+      label(L"Тема интерфейса:", 14, 200, 150);
+      state->theme = CreateWindowExW(WS_EX_CLIENTEDGE, L"COMBOBOX", L"",
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST, 170,
+                                   198, 130, 200, hwnd, (HMENU)2009, g_hinst, nullptr);
+      SendMessageW(state->theme, CB_ADDSTRING, 0, (LPARAM)L"Системная");
+      SendMessageW(state->theme, CB_ADDSTRING, 0, (LPARAM)L"Светлая");
+      SendMessageW(state->theme, CB_ADDSTRING, 0, (LPARAM)L"Тёмная");
+      SendMessageW(state->theme, CB_SETCURSEL,
+                   state->settings->theme == L"dark"
+                       ? 2
+                       : (state->settings->theme == L"light" ? 1 : 0),
+                   0);
       CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                      286, 214, 92, 30, hwnd, (HMENU)IDOK, g_hinst, nullptr);
-      CreateWindowExW(0, L"BUTTON", L"Отмена", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 386, 214, 92,
+                      286, 262, 92, 30, hwnd, (HMENU)IDOK, g_hinst, nullptr);
+      CreateWindowExW(0, L"BUTTON", L"Отмена", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 386, 262, 92,
                       30, hwnd, (HMENU)IDCANCEL, g_hinst, nullptr);
       for (HWND child : {state->exe, state->outdir, state->layout, state->sparse, state->check,
                          state->save, GetDlgItem(hwnd, IDOK), GetDlgItem(hwnd, IDCANCEL)}) {
@@ -677,6 +778,9 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         state->settings->sparse = IsDlgButtonChecked(hwnd, 2006) == BST_CHECKED;
         state->settings->check_images = IsDlgButtonChecked(hwnd, 2007) == BST_CHECKED;
         state->settings->save_log = IsDlgButtonChecked(hwnd, 2008) == BST_CHECKED;
+        const int theme_index = (int)SendMessageW(state->theme, CB_GETCURSEL, 0, 0);
+        state->settings->theme =
+            theme_index == 2 ? L"dark" : (theme_index == 1 ? L"light" : L"system");
         state->ok = true;
         DestroyWindow(hwnd);
         return 0;
@@ -687,6 +791,7 @@ LRESULT CALLBACK SettingsProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
       }
       break;
     }
+
     case WM_CLOSE:
       DestroyWindow(hwnd);
       return 0;
@@ -699,7 +804,7 @@ bool ShowSettingsDialog(HWND owner) {
   state.settings = &g_settings;
   HWND hwnd = CreateWindowExW(WS_EX_DLGMODALFRAME, L"SuperXSettings", L"Настройки superX",
                               WS_POPUP | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT,
-                              500, 292, owner, nullptr, g_hinst, &state);
+                              500, 340, owner, nullptr, g_hinst, &state);
   if (hwnd == nullptr) return false;
   CenterWindow(hwnd, owner);
   EnableWindow(owner, FALSE);
@@ -713,7 +818,10 @@ bool ShowSettingsDialog(HWND owner) {
   }
   EnableWindow(owner, TRUE);
   SetForegroundWindow(owner);
-  if (state.ok) SaveSettings();
+  if (state.ok) {
+    SaveSettings();
+    ApplyTheme();
+  }
   return state.ok;
 }
 
@@ -1099,19 +1207,19 @@ void DrawSidebarButton(const DRAWITEMSTRUCT* item) {
   const bool pressed = (item->itemState & ODS_SELECTED) != 0;
   const bool hover = !disabled && g_hover == item->hwndItem;
 
-  HBRUSH background = CreateSolidBrush(pressed ? kPressed : (hover ? kHover : kCard));
+  HBRUSH background = CreateSolidBrush(pressed ? g_pal.pressed : (hover ? g_pal.hover : g_pal.card));
   DrawRounded(dc, rc, 8, background, nullptr);
   DeleteObject(background);
 
   SetBkMode(dc, TRANSPARENT);
   SelectObject(dc, g_icons);
-  SetTextColor(dc, disabled ? kDisabled : kAccent);
+  SetTextColor(dc, disabled ? g_pal.muted : g_pal.accent);
   RECT icon_rc{rc.left + 12, rc.top, rc.left + 40, rc.bottom};
   DrawTextW(dc, GlyphFor((int)item->CtlID), -1, &icon_rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
   SelectObject(dc, g_font);
-  SetTextColor(dc, disabled ? kDisabled : kText);
+  SetTextColor(dc, disabled ? g_pal.muted : g_pal.text);
   RECT text_rc{rc.left + 44, rc.top, rc.right - 10, rc.bottom};
   DrawTextW(dc, text, -1, &text_rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
@@ -1129,6 +1237,44 @@ HWND CreateSidebarButton(HWND parent, int id, const wchar_t* text, int x, int y,
   SendMessageW(button, WM_SETFONT, (WPARAM)g_font, TRUE);
   g_buttons.push_back(button);
   return button;
+}
+
+LRESULT CALLBACK HeaderProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+  if (msg == WM_ERASEBKGND) return 1;
+  if (msg == WM_PAINT) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(hwnd, &ps);
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    FillRect(dc, &rc, g_card_brush);
+    SelectObject(dc, g_font_bold);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, g_pal.muted);
+    const int count = Header_GetItemCount(hwnd);
+    for (int i = 0; i < count; ++i) {
+      RECT item_rc;
+      if (Header_GetItemRect(hwnd, i, &item_rc) == FALSE) continue;
+      wchar_t text[256] = {0};
+      HDITEMW item{};
+      item.mask = HDI_TEXT | HDI_FORMAT;
+      item.pszText = text;
+      item.cchTextMax = 256;
+      Header_GetItem(hwnd, i, &item);
+      RECT text_rc = item_rc;
+      text_rc.left += 8;
+      text_rc.right -= 8;
+      UINT format = DT_SINGLELINE | DT_VCENTER;
+      format |= (item.fmt & HDF_RIGHT) != 0 ? DT_RIGHT : DT_LEFT;
+      DrawTextW(dc, text, -1, &text_rc, format);
+      RECT separator{item_rc.right - 1, item_rc.top + 6, item_rc.right, item_rc.bottom - 6};
+      if (separator.right > separator.left) FillRect(dc, &separator, g_border_brush);
+    }
+    RECT line{0, rc.bottom - 1, rc.right, rc.bottom};
+    FillRect(dc, &line, g_border_brush);
+    EndPaint(hwnd, &ps);
+    return 0;
+  }
+  return CallWindowProcW(g_header_proc, hwnd, msg, wparam, lparam);
 }
 
 void CreateControls(HWND hwnd) {
@@ -1155,6 +1301,10 @@ void CreateControls(HWND hwnd) {
   }
 
   g_cancel = CreateSidebarButton(hwnd, ID_CANCEL, L"Остановить", 12, y + 8, kSidebar - 24, 34);
+
+  CreateSidebarButton(hwnd, ID_SETTINGS, L"Настройки", 12, 620, kSidebar - 24, 34);
+  CreateSidebarButton(hwnd, ID_HELP, L"Справка", 12, 660, kSidebar - 24, 34);
+  CreateSidebarButton(hwnd, ID_ABOUT, L"О программе", 12, 700, kSidebar - 24, 34);
   EnableWindow(g_cancel, FALSE);
 
   g_path = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_PATHELLIPSIS,
@@ -1166,9 +1316,9 @@ void CreateControls(HWND hwnd) {
                                 LVS_SHOWSELALWAYS,
                             kSidebar + 16, 64, 400, 214, hwnd, (HMENU)3001, g_hinst, nullptr);
   ListView_SetExtendedListViewStyle(g_table, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-  ListView_SetBkColor(g_table, kCard);
-  ListView_SetTextBkColor(g_table, kCard);
-  ListView_SetTextColor(g_table, kText);
+  ListView_SetBkColor(g_table, g_pal.card);
+  ListView_SetTextBkColor(g_table, g_pal.card);
+  ListView_SetTextColor(g_table, g_pal.text);
   SendMessageW(g_table, WM_SETFONT, (WPARAM)g_font, TRUE);
   struct Column {
     const wchar_t* title;
@@ -1189,7 +1339,11 @@ void CreateControls(HWND hwnd) {
     ListView_InsertColumn(g_table, i, &column);
   }
   HWND header = ListView_GetHeader(g_table);
-  if (header != nullptr) SendMessageW(header, WM_SETFONT, (WPARAM)g_font_bold, TRUE);
+  if (header != nullptr) {
+    SendMessageW(header, WM_SETFONT, (WPARAM)g_font_bold, TRUE);
+    g_header_proc = (WNDPROC)GetWindowLongPtrW(header, GWLP_WNDPROC);
+    SetWindowLongPtrW(header, GWLP_WNDPROC, (LONG_PTR)HeaderProc);
+  }
 
   g_log = CreateWindowExW(0, L"EDIT", L"",
                           WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY |
@@ -1239,12 +1393,12 @@ void PaintWindow(HWND hwnd) {
 
   SetBkMode(dc, TRANSPARENT);
   SelectObject(dc, g_title);
-  SetTextColor(dc, kAccent);
+  SetTextColor(dc, g_pal.accent);
   RECT title{18, 10, kSidebar - 18, 44};
   DrawTextW(dc, L"superX", -1, &title, DT_LEFT | DT_SINGLELINE);
 
   SelectObject(dc, g_font_small);
-  SetTextColor(dc, kMuted);
+  SetTextColor(dc, g_pal.muted);
   RECT subtitle{18, 42, kSidebar - 18, 60};
   DrawTextW(dc, L"сборка super.img", -1, &subtitle, DT_LEFT | DT_SINGLELINE);
 
@@ -1254,7 +1408,7 @@ void PaintWindow(HWND hwnd) {
   DrawRounded(dc, log_card, 12, g_card_brush, g_border_pen);
 
   SelectObject(dc, g_font_bold);
-  SetTextColor(dc, kText);
+  SetTextColor(dc, g_pal.text);
   RECT table_caption{kSidebar + 16, 42, rc.right - 24, 62};
   DrawTextW(dc, L"Разделы", -1, &table_caption, DT_LEFT | DT_SINGLELINE);
   RECT log_caption{kSidebar + 16, 300, rc.right - 24, 320};
@@ -1262,11 +1416,11 @@ void PaintWindow(HWND hwnd) {
 
   RECT track{kSidebar + 16, rc.bottom - 46, rc.right - 24, rc.bottom - 40};
   if (track.right > track.left) {
-    DrawRounded(dc, track, 3, CreateSolidBrush(kTrack), nullptr);
+    DrawRounded(dc, track, 3, CreateSolidBrush(g_pal.track), nullptr);
     if (g_percent > 0) {
       RECT fill = track;
       fill.right = track.left + (track.right - track.left) * g_percent / 100;
-      HBRUSH accent = CreateSolidBrush(kAccent);
+      HBRUSH accent = CreateSolidBrush(g_pal.accent);
       DrawRounded(dc, fill, 3, accent, nullptr);
       DeleteObject(accent);
     }
@@ -1314,6 +1468,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       DragAcceptFiles(hwnd, TRUE);
       CreateControls(hwnd);
       BuildMenu(hwnd);
+      ApplyTheme();
       return 0;
     case WM_SIZE: {
       const int width = LOWORD(lparam);
@@ -1332,10 +1487,10 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       HWND control = (HWND)lparam;
       SetBkMode(dc, TRANSPARENT);
       if (control == g_log) {
-        SetTextColor(dc, kText);
+        SetTextColor(dc, g_pal.text);
         return (LRESULT)g_card_brush;
       }
-      SetTextColor(dc, kMuted);
+      SetTextColor(dc, g_pal.muted);
       return (LRESULT)g_bg_brush;
     }
     case WM_DRAWITEM: {
@@ -1357,6 +1512,16 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       return 0;
     case WM_NOTIFY: {
       NMHDR* header = reinterpret_cast<NMHDR*>(lparam);
+      if (header->hwndFrom == g_table && header->code == NM_CUSTOMDRAW) {
+        LPNMLVCUSTOMDRAW draw = reinterpret_cast<LPNMLVCUSTOMDRAW>(lparam);
+        if (draw->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+        if (draw->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) {
+          draw->clrText = g_pal.text;
+          draw->clrTextBk = g_pal.card;
+          return CDRF_NEWFONT;
+        }
+        return CDRF_DODEFAULT;
+      }
       if (header->idFrom == 3001 && header->code == NM_DBLCLK) {
         const int index = ListView_GetNextItem(g_table, -1, LVNI_SELECTED);
         if (index >= 0 && index < (int)g_rows.size()) OnExtract(g_rows[(size_t)index].name);
@@ -1479,6 +1644,15 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       SaveLogIfNeeded();
       return 0;
     }
+    case WM_SETTINGCHANGE:
+      if (g_settings.theme == L"system" && lparam != 0 &&
+          wcscmp(reinterpret_cast<const wchar_t*>(lparam), L"ImmersiveColorSet") == 0) {
+        ApplyTheme();
+      }
+      break;
+    case WM_THEMECHANGED:
+      if (g_settings.theme == L"system") ApplyTheme();
+      break;
     case WM_CLOSE:
       if (g_running) {
         if (MessageBoxW(hwnd, L"Идёт операция. Остановить и выйти?", kAppName,
@@ -1557,12 +1731,8 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
                         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                         DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
-  g_bg_brush = CreateSolidBrush(kBg);
-  g_card_brush = CreateSolidBrush(kCard);
-  g_border_brush = CreateSolidBrush(kBorder);
-  g_border_pen = CreatePen(PS_SOLID, 1, kBorder);
-
   LoadSettings();
+  ApplyTheme();
 
   HWND hwnd = CreateWindowExW(
       0, L"SuperXMain", (std::wstring(kAppName) + L" — сборка и разборка super.img").c_str(),
@@ -1598,6 +1768,20 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show) {
   }
   return 0;
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
