@@ -111,6 +111,7 @@ HWND g_log = nullptr;
 HWND g_status = nullptr;
 HWND g_cancel = nullptr;
 HWND g_hover = nullptr;
+int g_menu_hot = -1;
 WNDPROC g_button_proc = nullptr;
 WNDPROC g_header_proc = nullptr;
 LRESULT CALLBACK ButtonProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
@@ -352,6 +353,7 @@ void SaveSettings() {
 }
 
 void BuildMenu(HWND hwnd);
+void PaintMenuBar(HWND hwnd);
 
 void InitDarkModeApi() {
   HMODULE module = LoadLibraryW(L"uxtheme.dll");
@@ -382,7 +384,42 @@ void ApplyDarkMode() {
     if (old != nullptr) DestroyMenu(old);
     BuildMenu(g_hwnd);
     DrawMenuBar(g_hwnd);
+    g_menu_hot = -1;
+    PaintMenuBar(g_hwnd);
   }
+}
+
+void PaintMenuBar(HWND hwnd) {
+  HDC dc = GetWindowDC(hwnd);
+  if (dc == nullptr) return;
+  HMENU menu = GetMenu(hwnd);
+  MENUBARINFO info{};
+  info.cbSize = sizeof(info);
+  if (menu != nullptr && GetMenuBarInfo(hwnd, OBJID_MENU, 0, &info)) {
+    RECT frame;
+    GetWindowRect(hwnd, &frame);
+    RECT bar = info.rcBar;
+    OffsetRect(&bar, -frame.left, -frame.top);
+    FillRect(dc, &bar, g_bg_brush);
+
+    HBRUSH hover = CreateSolidBrush(g_pal.hover);
+    const int count = GetMenuItemCount(menu);
+    for (int i = 0; i < count; ++i) {
+      RECT item;
+      if (!GetMenuItemRect(hwnd, menu, i, &item)) continue;
+      OffsetRect(&item, -frame.left, -frame.top);
+      if (i == g_menu_hot) FillRect(dc, &item, hover);
+
+      wchar_t text[128] = {0};
+      GetMenuStringW(menu, i, text, 127, MF_BYPOSITION);
+      SetBkMode(dc, TRANSPARENT);
+      SelectObject(dc, g_font);
+      SetTextColor(dc, g_pal.text);
+      DrawTextW(dc, text, -1, &item, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    DeleteObject(hover);
+  }
+  ReleaseDC(hwnd, dc);
 }
 
 void ApplyTheme() {
@@ -1371,7 +1408,7 @@ void OnHelp() {
 LRESULT CALLBACK AboutProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
   switch (msg) {
     case WM_CREATE:
-      CreateFlatControl(hwnd, IDOK, L"OK", 152, 156, 96, 30);
+      CreateFlatControl(hwnd, IDOK, L"OK", 284, 156, 96, 30);
       return 0;
     case WM_ERASEBKGND: {
       RECT rc;
@@ -1820,6 +1857,23 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       const int height = HIWORD(lparam);
       LayoutChildren(hwnd, width, height);
       InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
+    case WM_NCPAINT:
+      DefWindowProcW(hwnd, msg, wparam, lparam);
+      PaintMenuBar(hwnd);
+      return 0;
+    case WM_NCACTIVATE:
+      PaintMenuBar(hwnd);
+      break;
+    case WM_MENUSELECT: {
+      const UINT flags = HIWORD(wparam);
+      if (flags == 0xFFFF && lparam == 0) {
+        g_menu_hot = -1;
+      } else if (reinterpret_cast<HMENU>(lparam) == GetMenu(hwnd)) {
+        g_menu_hot = LOWORD(wparam);
+      }
+      PaintMenuBar(hwnd);
       return 0;
     }
     case WM_ERASEBKGND:
