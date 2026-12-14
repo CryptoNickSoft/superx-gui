@@ -1,0 +1,8 @@
+﻿/bin/
+*.obj
+*.res
+*.res.o
+*.log
+.multitool/
+Thumbs.db
+desktop.ini
