@@ -12,6 +12,7 @@
 #include <objbase.h>
 #include <dwmapi.h>
 #include <uxtheme.h>
+#include <windowsx.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -112,6 +113,9 @@ HWND g_status = nullptr;
 HWND g_cancel = nullptr;
 HWND g_hover = nullptr;
 int g_menu_hot = -1;
+HMENU g_menu = nullptr;
+std::vector<RECT> g_menu_rects;
+const int kMenuBar = 30;
 WNDPROC g_button_proc = nullptr;
 WNDPROC g_header_proc = nullptr;
 LRESULT CALLBACK ButtonProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
@@ -352,8 +356,9 @@ void SaveSettings() {
                              path.c_str());
 }
 
-void BuildMenu(HWND hwnd);
-void PaintMenuBar(HWND hwnd);
+void BuildMenu();
+void PaintMenuBar(HDC dc, int width);
+int MenuIndexAt(int x, int y);
 
 void InitDarkModeApi() {
   HMODULE module = LoadLibraryW(L"uxtheme.dll");
@@ -377,49 +382,6 @@ void ApplyDarkMode() {
   SetWindowTheme(g_hwnd, g_dark ? L"DarkMode_Explorer" : nullptr, nullptr);
   SetWindowTheme(g_log, g_dark ? L"DarkMode_Explorer" : nullptr, nullptr);
   SetWindowTheme(g_table, g_dark ? L"DarkMode_Explorer" : nullptr, nullptr);
-
-  if (g_hwnd != nullptr) {
-    HMENU old = GetMenu(g_hwnd);
-    SetMenu(g_hwnd, nullptr);
-    if (old != nullptr) DestroyMenu(old);
-    BuildMenu(g_hwnd);
-    DrawMenuBar(g_hwnd);
-    g_menu_hot = -1;
-    PaintMenuBar(g_hwnd);
-  }
-}
-
-void PaintMenuBar(HWND hwnd) {
-  HDC dc = GetWindowDC(hwnd);
-  if (dc == nullptr) return;
-  HMENU menu = GetMenu(hwnd);
-  MENUBARINFO info{};
-  info.cbSize = sizeof(info);
-  if (menu != nullptr && GetMenuBarInfo(hwnd, OBJID_MENU, 0, &info)) {
-    RECT frame;
-    GetWindowRect(hwnd, &frame);
-    RECT bar = info.rcBar;
-    OffsetRect(&bar, -frame.left, -frame.top);
-    FillRect(dc, &bar, g_bg_brush);
-
-    HBRUSH hover = CreateSolidBrush(g_pal.hover);
-    const int count = GetMenuItemCount(menu);
-    for (int i = 0; i < count; ++i) {
-      RECT item;
-      if (!GetMenuItemRect(hwnd, menu, i, &item)) continue;
-      OffsetRect(&item, -frame.left, -frame.top);
-      if (i == g_menu_hot) FillRect(dc, &item, hover);
-
-      wchar_t text[128] = {0};
-      GetMenuStringW(menu, i, text, 127, MF_BYPOSITION);
-      SetBkMode(dc, TRANSPARENT);
-      SelectObject(dc, g_font);
-      SetTextColor(dc, g_pal.text);
-      DrawTextW(dc, text, -1, &item, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    }
-    DeleteObject(hover);
-  }
-  ReleaseDC(hwnd, dc);
 }
 
 void ApplyTheme() {
@@ -1677,7 +1639,7 @@ void CreateControls(HWND hwnd) {
       {ID_REMOVE, L"Удалить раздел"},
       {ID_DOCTOR, L"Проверка диска"},
       {ID_REFRESH, L"Пересчитать хеши"}};
-  int y = 84;
+  int y = kMenuBar + 54;
   for (const auto& def : actions) {
     CreateSidebarButton(hwnd, def.id, def.text, 12, y, kSidebar - 24, 34);
     y += 40;
@@ -1685,19 +1647,19 @@ void CreateControls(HWND hwnd) {
 
   g_cancel = CreateSidebarButton(hwnd, ID_CANCEL, L"Остановить", 12, y + 8, kSidebar - 24, 34);
 
-  CreateSidebarButton(hwnd, ID_SETTINGS, L"Настройки", 12, 620, kSidebar - 24, 34);
-  CreateSidebarButton(hwnd, ID_HELP, L"Справка", 12, 660, kSidebar - 24, 34);
-  CreateSidebarButton(hwnd, ID_ABOUT, L"О программе", 12, 700, kSidebar - 24, 34);
+  CreateSidebarButton(hwnd, ID_SETTINGS, L"Настройки", 12, kMenuBar + 620, kSidebar - 24, 34);
+  CreateSidebarButton(hwnd, ID_HELP, L"Справка", 12, kMenuBar + 660, kSidebar - 24, 34);
+  CreateSidebarButton(hwnd, ID_ABOUT, L"О программе", 12, kMenuBar + 700, kSidebar - 24, 34);
   EnableWindow(g_cancel, FALSE);
 
   g_path = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_PATHELLIPSIS,
-                           kSidebar + 16, 10, 400, 20, hwnd, nullptr, g_hinst, nullptr);
+                           kSidebar + 16, kMenuBar + 10, 400, 20, hwnd, nullptr, g_hinst, nullptr);
   SendMessageW(g_path, WM_SETFONT, (WPARAM)g_font_small, TRUE);
 
   g_table = CreateWindowExW(0, WC_LISTVIEWW, L"",
                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL |
                                 LVS_SHOWSELALWAYS,
-                            kSidebar + 16, 64, 400, 214, hwnd, (HMENU)3001, g_hinst, nullptr);
+                            kSidebar + 16, kMenuBar + 64, 400, 214, hwnd, (HMENU)3001, g_hinst, nullptr);
   ListView_SetExtendedListViewStyle(g_table, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
   ListView_SetBkColor(g_table, g_pal.card);
   ListView_SetTextBkColor(g_table, g_pal.card);
@@ -1731,19 +1693,19 @@ void CreateControls(HWND hwnd) {
   g_log = CreateWindowExW(0, L"EDIT", L"",
                           WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY |
                               ES_AUTOVSCROLL | ES_NOHIDESEL,
-                          kSidebar + 16, 322, 400, 300, hwnd, (HMENU)3002, g_hinst, nullptr);
+                          kSidebar + 16, kMenuBar + 322, 400, 300, hwnd, (HMENU)3002, g_hinst, nullptr);
   SendMessageW(g_log, WM_SETFONT, (WPARAM)g_mono, TRUE);
 
-  g_status = CreateWindowExW(0, L"STATIC", L"Готов", WS_CHILD | WS_VISIBLE, kSidebar + 16, 500,
+  g_status = CreateWindowExW(0, L"STATIC", L"Готов", WS_CHILD | WS_VISIBLE, kSidebar + 16, kMenuBar + 500,
                              400, 20, hwnd, nullptr, g_hinst, nullptr);
   SendMessageW(g_status, WM_SETFONT, (WPARAM)g_font_small, TRUE);
 }
 
 void LayoutChildren(HWND hwnd, int width, int height) {
-  if (g_path) MoveWindow(g_path, kSidebar + 16, 10, width - kSidebar - 32, 20, TRUE);
+  if (g_path) MoveWindow(g_path, kSidebar + 16, kMenuBar + 10, width - kSidebar - 32, 20, TRUE);
   const int table_width = width - kSidebar - 32;
-  if (g_table) MoveWindow(g_table, kSidebar + 16, 64, table_width, 214, TRUE);
-  if (g_log) MoveWindow(g_log, kSidebar + 16, 322, table_width, height - 322 - 64, TRUE);
+  if (g_table) MoveWindow(g_table, kSidebar + 16, kMenuBar + 64, table_width, 214, TRUE);
+  if (g_log) MoveWindow(g_log, kSidebar + 16, kMenuBar + 322, table_width, height - kMenuBar - 322 - 64, TRUE);
   if (g_status) MoveWindow(g_status, kSidebar + 16, height - 30, table_width, 20, TRUE);
 
   if (g_table) {
@@ -1769,32 +1731,32 @@ void PaintWindow(HWND hwnd) {
   GetClientRect(hwnd, &rc);
 
   FillRect(dc, &rc, g_bg_brush);
-  RECT sidebar{0, 0, kSidebar, rc.bottom};
+  RECT sidebar{0, kMenuBar, kSidebar, rc.bottom};
   FillRect(dc, &sidebar, g_card_brush);
-  RECT line{kSidebar - 1, 0, kSidebar, rc.bottom};
+  RECT line{kSidebar - 1, kMenuBar, kSidebar, rc.bottom};
   FillRect(dc, &line, g_border_brush);
 
   SetBkMode(dc, TRANSPARENT);
   SelectObject(dc, g_title);
   SetTextColor(dc, g_pal.accent);
-  RECT title{18, 10, kSidebar - 18, 44};
+  RECT title{18, kMenuBar + 10, kSidebar - 18, kMenuBar + 44};
   DrawTextW(dc, L"superX", -1, &title, DT_LEFT | DT_SINGLELINE);
 
   SelectObject(dc, g_font_small);
   SetTextColor(dc, g_pal.muted);
-  RECT subtitle{18, 42, kSidebar - 18, 60};
+  RECT subtitle{18, kMenuBar + 42, kSidebar - 18, kMenuBar + 60};
   DrawTextW(dc, L"сборка super.img", -1, &subtitle, DT_LEFT | DT_SINGLELINE);
 
-  RECT table_card{kSidebar + 8, 36, rc.right - 8, 36 + 250};
+  RECT table_card{kSidebar + 8, kMenuBar + 36, rc.right - 8, kMenuBar + 36 + 250};
   DrawRounded(dc, table_card, 12, g_card_brush, g_border_pen);
-  RECT log_card{kSidebar + 8, 294, rc.right - 8, rc.bottom - 56};
+  RECT log_card{kSidebar + 8, kMenuBar + 294, rc.right - 8, rc.bottom - 56};
   DrawRounded(dc, log_card, 12, g_card_brush, g_border_pen);
 
   SelectObject(dc, g_font_bold);
   SetTextColor(dc, g_pal.text);
-  RECT table_caption{kSidebar + 16, 42, rc.right - 24, 62};
+  RECT table_caption{kSidebar + 16, kMenuBar + 42, rc.right - 24, kMenuBar + 62};
   DrawTextW(dc, L"Разделы", -1, &table_caption, DT_LEFT | DT_SINGLELINE);
-  RECT log_caption{kSidebar + 16, 300, rc.right - 24, 320};
+  RECT log_caption{kSidebar + 16, kMenuBar + 300, rc.right - 24, kMenuBar + 320};
   DrawTextW(dc, L"Журнал", -1, &log_caption, DT_LEFT | DT_SINGLELINE);
 
   RECT track{kSidebar + 16, rc.bottom - 46, rc.right - 24, rc.bottom - 40};
@@ -1809,17 +1771,20 @@ void PaintWindow(HWND hwnd) {
     }
   }
 
+  PaintMenuBar(dc, rc.right);
+
   EndPaint(hwnd, &ps);
 }
 
-void BuildMenu(HWND hwnd) {
-  HMENU menu = CreateMenu();
+void BuildMenu() {
+  if (g_menu != nullptr) DestroyMenu(g_menu);
+  g_menu = CreateMenu();
   HMENU file = CreatePopupMenu();
   AppendMenuW(file, MF_STRING, ID_OPEN_IMAGE, L"Открыть образ…");
   AppendMenuW(file, MF_STRING, ID_OPEN_PROJECT, L"Открыть проект…");
   AppendMenuW(file, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(file, MF_STRING, ID_EXIT, L"Выход");
-  AppendMenuW(menu, MF_POPUP, (UINT_PTR)file, L"Файл");
+  AppendMenuW(g_menu, MF_POPUP, (UINT_PTR)file, L"Файл");
 
   HMENU actions = CreatePopupMenu();
   AppendMenuW(actions, MF_STRING, ID_INFO, L"Информация");
@@ -1834,14 +1799,51 @@ void BuildMenu(HWND hwnd) {
   AppendMenuW(actions, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(actions, MF_STRING, ID_DOCTOR, L"Проверить диск (doctor)");
   AppendMenuW(actions, MF_STRING, ID_REFRESH, L"Пересчитать хеши");
-  AppendMenuW(menu, MF_POPUP, (UINT_PTR)actions, L"Действия");
+  AppendMenuW(g_menu, MF_POPUP, (UINT_PTR)actions, L"Действия");
 
-  AppendMenuW(menu, MF_STRING, ID_SETTINGS, L"Настройки…");
+  AppendMenuW(g_menu, MF_STRING, ID_SETTINGS, L"Настройки…");
   HMENU help = CreatePopupMenu();
   AppendMenuW(help, MF_STRING, ID_HELP, L"Справка");
   AppendMenuW(help, MF_STRING, ID_ABOUT, L"О программе");
-  AppendMenuW(menu, MF_POPUP, (UINT_PTR)help, L"?");
-  SetMenu(hwnd, menu);
+  AppendMenuW(g_menu, MF_POPUP, (UINT_PTR)help, L"?");
+}
+
+void PaintMenuBar(HDC dc, int width) {
+  g_menu_rects.clear();
+  if (g_menu == nullptr) return;
+  RECT bar{0, 0, width, kMenuBar};
+  FillRect(dc, &bar, g_bg_brush);
+  RECT line{0, kMenuBar - 1, width, kMenuBar};
+  FillRect(dc, &line, g_border_brush);
+
+  HBRUSH hover = CreateSolidBrush(g_pal.hover);
+  int x = 12;
+  const int count = GetMenuItemCount(g_menu);
+  for (int i = 0; i < count; ++i) {
+    wchar_t text[64] = {0};
+    GetMenuStringW(g_menu, i, text, 63, MF_BYPOSITION);
+    SIZE size{0, 0};
+    SelectObject(dc, g_font);
+    GetTextExtentPoint32W(dc, text, (int)wcslen(text), &size);
+    RECT item{x, 0, x + size.cx + 26, kMenuBar - 1};
+    if (i == g_menu_hot) FillRect(dc, &item, hover);
+
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, g_pal.text);
+    DrawTextW(dc, text, -1, &item, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    g_menu_rects.push_back(item);
+    x += size.cx + 26;
+  }
+  DeleteObject(hover);
+}
+
+int MenuIndexAt(int x, int y) {
+  if (y < 0 || y >= kMenuBar) return -1;
+  for (size_t i = 0; i < g_menu_rects.size(); ++i) {
+    const RECT& rc = g_menu_rects[i];
+    if (x >= rc.left && x < rc.right) return (int)i;
+  }
+  return -1;
 }
 
 LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -1850,6 +1852,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       g_hwnd = hwnd;
       DragAcceptFiles(hwnd, TRUE);
       CreateControls(hwnd);
+      BuildMenu();
       ApplyTheme();
       return 0;
     case WM_SIZE: {
@@ -1859,22 +1862,48 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     }
-    case WM_NCPAINT:
-      DefWindowProcW(hwnd, msg, wparam, lparam);
-      PaintMenuBar(hwnd);
-      return 0;
-    case WM_NCACTIVATE:
-      PaintMenuBar(hwnd);
-      break;
-    case WM_MENUSELECT: {
-      const UINT flags = HIWORD(wparam);
-      if (flags == 0xFFFF && lparam == 0) {
-        g_menu_hot = -1;
-      } else if (reinterpret_cast<HMENU>(lparam) == GetMenu(hwnd)) {
-        g_menu_hot = LOWORD(wparam);
+    case WM_MOUSEMOVE: {
+      const int index = MenuIndexAt(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+      if (index != g_menu_hot) {
+        g_menu_hot = index;
+        RECT bar{0, 0, 4096, kMenuBar};
+        InvalidateRect(hwnd, &bar, FALSE);
       }
-      PaintMenuBar(hwnd);
-      return 0;
+      if (index >= 0) {
+        TRACKMOUSEEVENT track{};
+        track.cbSize = sizeof(track);
+        track.dwFlags = TME_LEAVE;
+        track.hwndTrack = hwnd;
+        TrackMouseEvent(&track);
+      }
+      break;
+    }
+    case WM_MOUSELEAVE:
+      if (g_menu_hot != -1) {
+        g_menu_hot = -1;
+        RECT bar{0, 0, 4096, kMenuBar};
+        InvalidateRect(hwnd, &bar, FALSE);
+      }
+      break;
+    case WM_LBUTTONDOWN: {
+      const int index = MenuIndexAt(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+      if (index >= 0) {
+        HMENU popup = GetSubMenu(g_menu, index);
+        if (popup != nullptr) {
+          const RECT item = g_menu_rects[(size_t)index];
+          POINT pt{item.left, item.bottom};
+          ClientToScreen(hwnd, &pt);
+          SetForegroundWindow(hwnd);
+          TrackPopupMenu(popup, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON, pt.x, pt.y, 0,
+                         hwnd, nullptr);
+        } else {
+          SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(GetMenuItemID(g_menu, index), 0), 0);
+        }
+        g_menu_hot = -1;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      break;
     }
     case WM_ERASEBKGND:
       return 1;
