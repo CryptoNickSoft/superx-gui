@@ -252,6 +252,9 @@ std::wstring ToRelative(const std::wstring& path) {
     relative += target[i];
   }
   if (relative.empty()) relative = L".";
+  int ups = 0;
+  for (size_t i = 0; i + 1 < relative.size() && relative.compare(i, 2, L"..") == 0; i += 3) ++ups;
+  if (ups > 2) return full;
   return relative;
 }
 
